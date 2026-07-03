@@ -1,0 +1,313 @@
+= Geek Szitman Supercamera Custom Driver
+:toc: left
+:toc-title: Contents
+:toclevels: 3
+:icons: font
+:source-highlighter: rouge
+
+== Project Overview
+
+This project provides a Java 17 host for the *Geek szitman "supercamera"* (USB ID `2ce3:3828`), commonly sold as a smartphone endoscope or inspection camera.
+
+Because this hardware lacks standard USB Video Class (UVC) descriptors, native Linux modules like `uvcvideo` ignore it completely. Instead of standard UVC, the camera utilises a proprietary handshake protocol and transmits custom packets containing raw JPEG frames. This project reverse-engineers that protocol, handling the initialisation and packet decoding to make the camera usable within a desktop environment.
+
+Two entry points are provided:
+- **`DentalCameraFxApp`** — JavaFX GUI with live preview, brightness control,
+  per-filter toggles, capture-to-disk, and thumbnail gallery.
+- **`SupercameraNode`** — headless CLI that serves the raw stream as MJPEG over
+  HTTP, viewable directly in any browser.
+
+== Device Specifications
+
+[cols="1,2", options="header"]
+|===
+| Attribute | Details
+| *Vendor ID* | `0x2ce3` (Geek szitman)
+| *Product ID* | `0x3828` (supercamera)
+| *USB Version* | 2.0
+| *Interfaces* | 2 interfaces (Interface 1 uses multiple alternate settings)
+| *Endpoints* | Bulk transfer (`0x81` IN, `0x01` OUT)
+| *Protocol* | Proprietary handshake and packet payload (extractable JPEG stream)
+|===
+
+---
+
+== Hardware Configuration
+
+Before running any extraction scripts or custom drivers, you must ensure your operating system allows userspace applications to communicate directly with the USB endpoints.
+
+=== Linux Setup
+
+Create the USB rule file so that the USB device can by default be accessed by non-root users:
+
+[source,bash]
+----
+echo 'SUBSYSTEMS=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="2ce3", ATTRS{idProduct}=="3828", MODE="0666"' \
+  | sudo tee /etc/udev/rules.d/99-supercamera.rules
+----
+
+Then reload and trigger the rules:
+
+[source,bash]
+----
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+----
+
+[NOTE]
+====
+*Important:* Re-plug the device. Disconnect and reconnect the USB cable so that `udev` applies the new permissions.
+====
+
+To verify the permissions, check it with:
+
+[source,bash]
+----
+$ lsusb | grep 2ce3:3828
+# Expected -> Bus 001 Device 009: ID 2ce3:3828
+
+$ ls -l /dev/bus/usb/001/009
+# 001 is the BUS ID, 009 is the Device ID — adjust to your case
+# Expected -> crw-rw-rw- 1 root root 189, 8 Apr 30 21:58 /dev/bus/usb/001/009
+----
+
+=== Windows Setup: Replacing the Default USB Driver with Zadig
+
+When you plug in the camera, Windows will not natively know how to communicate with the `2ce3:3828` board. You must use a tool called *Zadig* to force the installation of a generic USB driver. This grants userspace libraries (like `libusb` or `usb4java`) direct access to the camera's endpoints without OS interference.
+
+1. Download and run https://zadig.akeo.ie/[Zadig].
+2. In the top menu, navigate to *Options* > *List All Devices*.
+3. Select the camera from the dropdown list (it will likely appear as *Geek szitman supercamera*).
+4. Select *WinUSB* (or *libusb-win32*) as the target driver.
+5. Click the *Replace Driver* button.
+
+---
+
+== Java Host (`dental-camera`)
+
+=== Prerequisites
+
+* JDK 17+ and Maven 3.6+
+* `libusb-1.0` installed system-wide:
++
+[source,bash]
+----
+sudo apt-get install libusb-1.0-0-dev
+----
+* The udev rule above applied so the device is accessible without root.
+
+=== Build
+
+[source,bash]
+----
+mvn package
+# -> target/dental-camera-0.1.0.jar         (thin jar – your classes only, 38 KB)
+# -> target/dental-camera-0.1.0-shaded.jar  (fat uber-jar – includes usb4java natives, 1.4 MB, executable)
+----
+
+The build produces *two* jars because the Maven Shade plugin repackages the
+original artifact into a self-contained fat jar with all dependencies bundled.
+The thin jar keeps the base artifact name; the fat jar carries the `-shaded`
+classifier so both are available.
+
+Only *one* third-party dependency is added: https://github.com/usb4java/usb4java[usb4java] 1.3.0 (a JNI binding over libusb). Everything else — JPEG codec, HTTP MJPEG server, JavaFX UI, logging — uses the JDK only.
+
+=== Run (Headless CLI)
+
+[source,bash]
+----
+# Auto-detect by VID/PID (recommended):
+java -jar target/dental-camera-0.1.0-shaded.jar
+
+# Pin to a specific bus/device (from `lsusb | grep 2ce3:3828`):
+java -jar target/dental-camera-0.1.0-shaded.jar --bus=1 --device=9 --camera-name=cam
+
+# Capture stills to a custom dir on hardware button press:
+java -jar target/dental-camera-0.1.0-shaded.jar --output-dir=./photos
+
+# Disable enhancement for raw-forward mode:
+java -jar target/dental-camera-0.1.0-shaded.jar --enhance=false
+----
+
+Then open http://localhost:8080/ in a browser to view the live stream.
+
+Press the *hardware button* on the device to save a JPEG to `--output-dir` (default `./captures/`). Each press writes one file (`<camera-name>_yyyyMMdd-HHmmss_SSS.jpg`); the button is rising-edge debounced so holding it does not produce repeats.
+
+=== Run (JavaFX GUI)
+
+[source,bash]
+----
+mvn javafx:run
+----
+
+Or from the fat jar:
+
+[source,bash]
+----
+java -jar target/dental-camera-0.1.0-shaded.jar --gui
+----
+
+The JavaFX window has three panels:
+
+*Left panel — controls:*
+* *Capture* — saves the current frame with brightness applied
+* *Set Dir...* — choose the output directory for captures
+* *Enable Filters* — master toggle for the enhancement pipeline
+* *WB / Contrast / Sharpen / Denoise / Vignette / Saturation* —
+  per-filter toggles with strength sliders (Sharpen, Denoise, Vignette, Saturation)
+* *Defaults* — resets all filter toggles and sliders to their defaults
+* Brightness slider (vertical) with +/- buttons and current value label
+
+*Center — live camera feed:*
+* Click the image to return to the live stream after viewing a captured photo
+
+*Right panel — thumbnail gallery:*
+* Newest capture at the top
+* Click a thumbnail to view the full photo (with brightness/gamma applied)
+* Count shown in the panel header
+
+*Keyboard shortcuts:*
+* `Space` — capture
+* `Ctrl+E` — toggle enhance filters
+* `Ctrl+D` — choose output directory
+
+On **4K monitors** (width ≥ 3840), the UI auto-scales 2.5× for readable text and controls.
+
+=== Options (CLI)
+
+[cols="2,1,3", options="header"]
+|===
+| Flag | Default | Meaning
+| `--bus=<n>` | auto | USB bus number
+| `--device=<n>` | auto | USB device address
+| `--camera-name=<str>` | `cam` | Name used in log lines and capture filenames
+| `--http-port=<n>` | `8080` | MJPEG HTTP server port
+| `--save-on-button=<bool>` | `true` | Save a JPEG on hardware button press (rising-edge debounced).
+| `--output-dir=<path>` | `./captures` | Directory for captured frames.
+| `--enhance=<bool>` | `true` | Master toggle for the enhancement pipeline.
+| `--wb=<bool>` | `true` | Auto white balance (gray-world + EMA smoothing).
+| `--contrast=<bool>` | `true` | Percentile histogram stretch.
+| `--sharpen=<0.0-1.0>` | `0.5` | Unsharp mask strength.
+| `--denoise=<0.0-0.9>` | `0.3` | Temporal IIR denoise strength; `0` = off.
+| `--vignette=<0.0-1.0>` | `0` | Vignette correction strength; `0` = off.
+| `--saturation=<0.5-2.0>` | `1.5` | Saturation gain (`1.0` = neutral).
+| `--help`, `-h` | | Show usage
+|===
+
+=== Image Enhancement Pipeline
+
+The enhancement pipeline runs on a dedicated thread, decoupled from the USB spin
+loop so filter cost never affects stream FPS. The latest raw frame is pulled
+from an atomic slot, processed, and delivered to the display/MJPEG sink.
+
+Filters (all JDK, no OpenCV, ~6 ms/frame at 640×480):
+
+1. *Gray-world auto white balance* — corrects the blue LED cast typical of
+   endoscope LEDs. Per-frame gain computation with EMA smoothing (α=0.8) to
+   prevent flicker on near-monochrome scenes. Gains clamped to [0.5, 2.0].
+2. *Percentile histogram stretch* — clips at the 1st/99th percentile per
+   channel and rescales to full range. Fixes washed-out contrast.
+3. *Unsharp mask* — 3×3 convolution kernel restoring edge crispness lost to
+   JPEG compression. Strength controlled by `--sharpen` (0-1).
+4. *Temporal IIR blend* — `out = α·curr + (1-α)·prev` per pixel. Smooths
+   temporal noise/flicker. α = `1 - --denoise`.
+5. *Vignette correction* — radial brightness falloff from centre to corners.
+   Strength controlled by `--vignette` (0-1, default 0).
+6. *Saturation boost* — multiplies (pixel - gray) by a gain factor.
+   Controlled by `--saturation` (0.5-2.0, default 1.5).
+
+WB and contrast are fused into a single per-pixel LUT pass (one table lookup
+per channel per pixel). Disable filters individually with `--wb=false`,
+`--contrast=false`, etc. Use `--enhance=false` for a true bypass
+(byte-for-byte identical to the non-enhanced path, zero added latency).
+
+---
+
+== Package Structure
+
+[source]
+----
+com.ortoviva.camera.dental
+├── app/                         ← entry points
+│   ├── DentalCameraFxApp.java       JavaFX GUI
+│   └── SupercameraNode.java         headless CLI
+├── camera/                      ← camera control & image pipeline
+│   ├── EndoscopeCamera.java         controller / spin loop
+│   ├── FrameSaver.java              async JPEG writer
+│   └── ImageEnhancer.java           WB + contrast + sharpen + denoise + vignette + saturation
+├── device/                      ← USB transport & protocol
+│   ├── UppCamera.java               UPP frame parser / JPEG reassembler
+│   └── UsbSupercamera.java          libusb wrapper
+├── server/                      ← HTTP streaming
+│   └── MjpegHttpServer.java         MJPEG-over-HTTP
+└── util/
+    └── ThrottledLogger.java         rate-limited logging
+----
+
+== Architecture
+
+The pipeline, from USB wire to browser / JavaFX display, is:
+
+----
+UsbSupercamera  →  UppCamera  →  EndoscopeCamera  →  ImageEnhancer (async)
+    (bulk IN)     (UPP parser/        (corruption         (wb/contrast/
+                JPEG reassembler)      filter)           sharpen/denoise/
+                                                          vignette/sat)
+                                          |
+                                   MjpegHttpServer
+                                  (browser-viewable)
+                                          |
+                                   DentalCameraFxApp
+                                  (JavaFX live view)
+----
+
+[cols="1,3", options="header"]
+|===
+| Class | Package | Responsibility
+| `UsbSupercamera` | `device` | libusb wrapper. Opens device by VID/PID or bus/address, claims interfaces, sends streaming init sequence, exposes a `update()` bulk-read loop.
+| `UppCamera` | `device` | Stateful UPP frame parser. Strips USB and camera headers, accumulates payload bytes by FID, emits completed JPEG buffers. Handles rising-edge debounce of the hardware button.
+| `EndoscopeCamera` | `camera` | Top-level controller. Drives the USB spin loop, decodes JPEG, applies corruption filter (min size, dimension stability, darkness check), routes to enhancer or raw sink, tracks FPS, auto-recovers after 10 consecutive drops.
+| `ImageEnhancer` | `camera` | Async enhancement worker. Daemon thread with latest-wins `AtomicReference` slot. Applies WB+contrast LUT, unsharp mask (`ConvolveOp`), temporal IIR blend, vignette correction, and saturation boost. All filters are individually toggleable at runtime.
+| `MjpegHttpServer` | `server` | JDK `com.sun.net.httpserver` wrapper. Serves `multipart/x-mixed-replace` MJPEG to any number of browser clients.
+| `FrameSaver` | `camera` | Background JPEG writer. Bounded queue (capacity 8) on a daemon thread; drops oldest pending save on overflow rather than blocking the spin loop.
+| `ThrottledLogger` | `util` | Key-based rate limiter for log messages; equivalent to ROS `ROS_WARN_THROTTLE`.
+| `SupercameraNode` | `app` | Headless entry point. Parses CLI flags, wires all components, runs spin loop, registers shutdown hook.
+| `DentalCameraFxApp` | `app` | JavaFX entry point. Provides live preview, brightness slider, per-filter toggles, capture-to-disk with brightness applied, thumbnail gallery, and keyboard shortcuts.
+|===
+
+=== UPP Packet Layout
+
+Each USB bulk transfer carries:
+
+[source]
+----
+[ USB header (5 bytes) ][ Camera header (7 bytes) ][ JPEG payload (variable) ]
+
+USB header (little-endian):
+  magic   u16  = 0xBBAA
+  cid     u8   = 7
+  length  u16
+
+Camera header (little-endian):
+  fid         u8    frame id; changes on each new JPEG
+  cam_num     u8    must be 0 or 1
+  flags       u8    bit 0 = has_g, bit 1 = button_press, bits 2-7 = other (must be 0)
+  g_sensor    u32   (unused)
+----
+
+Frames with `cam_num >= 2` or non-zero `other` bits are discarded. Multiple transfers sharing the same `fid` are concatenated; a `fid` change triggers JPEG validation and delivery.
+
+=== JPEG Validation
+
+Assembled buffers are validated before delivery (`UppCamera.validateFrameBuffer`):
+
+* Minimum size: 1024 bytes
+* SOI marker (`0xFF 0xD8`) at offset 0
+* EOI marker (`0xFF 0xD9`) at the last two bytes
+* Structural marker scan confirming at least one valid JPEG segment sequence
+
+`EndoscopeCamera` applies a second-pass corruption filter after decoding:
+
+* Minimum decoded dimensions: 160×120
+* Size must remain within ±10% of the first good frame's dimensions
+* At least 5% of pixels must have non-zero luminance (darkness check)
