@@ -98,43 +98,50 @@ sudo apt-get install libusb-1.0-0-dev
 
 === Build
 
+==== Shaded Uber-Jar
+
 [source,bash]
 ----
 mvn package
-# -> target/dental-camera-0.1.0.jar         (thin jar – your classes only, 38 KB)
-# -> target/dental-camera-0.1.0-shaded.jar  (fat uber-jar – includes usb4java natives, 1.4 MB, executable)
+# -> target/dental-camera-VERSION.jar         (thin jar – classes only, ~38 KB)
+# -> target/dental-camera-VERSION-shaded.jar  (fat uber-jar – includes usb4java
+#                                              natives, ~1.4 MB, executable)
 ----
 
-The build produces *two* jars because the Maven Shade plugin repackages the
-original artifact into a self-contained fat jar with all dependencies bundled.
-The thin jar keeps the base artifact name; the fat jar carries the `-shaded`
-classifier so both are available.
+The build produces *two* jars: the Maven Shade plugin repackages the original
+artifact into a self-contained fat jar with all dependencies bundled. The thin
+jar keeps the base artifact name; the fat jar carries the `-shaded` classifier.
 
-Only *one* third-party dependency is added: https://github.com/usb4java/usb4java[usb4java] 1.3.0 (a JNI binding over libusb). Everything else — JPEG codec, HTTP MJPEG server, JavaFX UI, logging — uses the JDK only.
+The only third-party dependency is https://github.com/usb4java/usb4java[usb4java] 1.3.0
+(a JNI libusb binding). Everything else — JPEG codec, HTTP MJPEG server, JavaFX UI,
+logging — uses the JDK only.
 
-=== Distribution Packages
+==== Platform Distribution Archives
 
-Build a platform-specific distributable archive:
+Build a platform-specific archive with launcher scripts:
 
 [source,bash]
 ----
 # On Linux:
 mvn package -P dist-linux
-# -> target/dental-camera-0.1.0-linux.tar.gz
+# -> target/dental-camera-VERSION-linux.tar.gz
 
 # On Windows (build on Windows):
 mvn package -P dist-windows
-# -> target/dental-camera-0.1.0-windows.zip
+# -> target/dental-camera-VERSION-windows.zip
 ----
 
 The archive contains:
 
-dental-camera-0.1.0/
+[source]
+----
+dental-camera-VERSION/
 ├── dental-camera              # GUI launcher (Linux) / .bat (Windows)
 ├── dental-camera-headless     # MJPEG server launcher (Linux) / .bat (Windows)
 ├── lib/
 │   └── dental-camera.jar      # shaded uber-jar
 └── README.adoc
+----
 
 Usage after extracting:
 
@@ -147,6 +154,7 @@ Usage after extracting:
 
 [NOTE]
 ====
+Replace `VERSION` in filenames with the actual version from `pom.xml` (e.g. `0.1.0`).
 The GUI requires a JDK that bundles JavaFX (Liberica, ZuluFX, or Oracle JDK).
 The headless server works on any JDK 17+. The launcher scripts detect a missing
 JavaFX and print a helpful message.
@@ -157,19 +165,19 @@ JavaFX and print a helpful message.
 [source,bash]
 ----
 # Auto-detect by VID/PID (recommended):
-java -jar target/dental-camera-0.1.0-shaded.jar --http
+java -jar target/dental-camera-VERSION-shaded.jar --http
 
 # Pin to a specific bus/device (from `lsusb | grep 2ce3:3828`):
-java -jar target/dental-camera-0.1.0-shaded.jar --http --bus=1 --device=9 --camera-name=cam
+java -jar target/dental-camera-VERSION-shaded.jar --http --bus=1 --device=9 --camera-name=cam
 
 # Capture stills to a custom dir on hardware button press:
-java -jar target/dental-camera-0.1.0-shaded.jar --http --output-dir=./photos
+java -jar target/dental-camera-VERSION-shaded.jar --http --output-dir=./photos
 
 # Disable enhancement for raw-forward mode:
-java -jar target/dental-camera-0.1.0-shaded.jar --http --enhance=false
+java -jar target/dental-camera-VERSION-shaded.jar --http --enhance=false
 
 # Upscale 2× with bilinear interpolation (faster than bicubic):
-java -jar target/dental-camera-0.1.0-shaded.jar --http --upscale=2.0 --upscale-quality=bilinear
+java -jar target/dental-camera-VERSION-shaded.jar --http --upscale=2.0 --upscale-quality=bilinear
 ----
 
 Then open http://localhost:8080/ in a browser to view the live stream.
@@ -187,7 +195,7 @@ Or from the fat jar (default mode, no flag needed):
 
 [source,bash]
 ----
-java -jar target/dental-camera-0.1.0-shaded.jar
+java -jar target/dental-camera-VERSION-shaded.jar
 ----
 
 The JavaFX window has three panels:

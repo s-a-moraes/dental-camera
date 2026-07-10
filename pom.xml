@@ -6,7 +6,7 @@
 
   <groupId>com.ortoviva.camera</groupId>
   <artifactId>dental-camera</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>jar</packaging>
   <name>dental-camera</name>
   <description>Java 17 standalone host for the Fantronics USB endoscope (port of ros1_fantronics_endoscope).</description>
