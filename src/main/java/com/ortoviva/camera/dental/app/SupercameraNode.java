@@ -24,7 +24,7 @@ import java.util.logging.Logger;
  * not spin the CPU).</p>
  *
  * <pre>
- *   java -jar dental-camera.jar --bus=1 --device=9 --camera-name=cam \
+ *   java -jar dental-camera.jar --http --bus=1 --device=9 --camera-name=cam \
  *                                --http-port=8080
  * </pre>
  */
@@ -92,6 +92,8 @@ public final class SupercameraNode {
 
         cam.setVignetteStrength(cfg.vignette());
         cam.setSaturationGain(cfg.saturation());
+        cam.setUpscaleFactor(cfg.upscale());
+        cam.setUpscaleQuality(cfg.upscaleQuality());
 
         LOG.info("'" + cfg.cameraName() + "' ready — entering spin loop");
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -107,6 +109,7 @@ public final class SupercameraNode {
                                int httpPort, boolean saveOnButton, Path outputDir,
                                ImageEnhancer.Config enhance,
                                float vignette, float saturation,
+                               float upscale, int upscaleQuality,
                                boolean help) { }
 
     static Config parseArgs(String[] args) {
@@ -132,6 +135,8 @@ public final class SupercameraNode {
         boolean enhance = true, wb = true, contrast = true;
         float sharpen = 0.5f, denoise = 0.3f;
         float vignette = 0f, saturation = 1.5f;
+        float upscale = 1.0f;
+        int upscaleQuality = ImageEnhancer.UPSCALE_BICUBIC;
 
         boolean parse(String a) {
             if (a.equals("--help") || a.equals("-h")) { help = true; return true; }
@@ -152,24 +157,37 @@ public final class SupercameraNode {
                 case "contrast":        contrast = Boolean.parseBoolean(val); return true;
                 case "sharpen":         sharpen = Float.parseFloat(val); return true;
                 case "denoise":         denoise = Float.parseFloat(val); return true;
-                case "vignette":        vignette = Float.parseFloat(val); return true;
-                case "saturation":      saturation = Float.parseFloat(val); return true;
+                case "vignette":          vignette = Float.parseFloat(val); return true;
+                case "saturation":        saturation = Float.parseFloat(val); return true;
+                case "upscale":           upscale = Float.parseFloat(val); return true;
+                case "upscale-quality":   upscaleQuality = parseUpscaleQuality(val); return true;
                 default:                return false;
             }
         }
 
         Config build() {
             ImageEnhancer.Config ec = enhance
-                    ? new ImageEnhancer.Config(true, wb, contrast, sharpen, denoise)
+                    ? new ImageEnhancer.Config(true, wb, contrast, sharpen, denoise,
+                                               upscale, upscaleQuality)
                     : ImageEnhancer.Config.OFF;
             return new Config(bus, device, cameraName, httpPort,
-                    saveOnButton, outputDir, ec, vignette, saturation, help);
+                    saveOnButton, outputDir, ec, vignette, saturation,
+                    upscale, upscaleQuality, help);
         }
+    }
+
+    static int parseUpscaleQuality(String val) {
+        return switch (val.toLowerCase()) {
+            case "bicubic"  -> ImageEnhancer.UPSCALE_BICUBIC;
+            case "bilinear" -> ImageEnhancer.UPSCALE_BILINEAR;
+            case "nearest"  -> ImageEnhancer.UPSCALE_NEAREST;
+            default         -> ImageEnhancer.UPSCALE_BICUBIC;
+        };
     }
 
     static void printHelp() {
         System.out.println("""
-                Usage: java -jar dental-camera.jar [options]
+                Usage: java -jar dental-camera.jar --http [options]
 
                 Options:
                   --bus=<n>               USB bus number (default: auto-detect by VID/PID 2ce3:3828)
@@ -188,6 +206,8 @@ public final class SupercameraNode {
                   --denoise=<0.0-0.9>     Temporal IIR denoise strength; 0=off (default: 0.3)
                   --vignette=<0.0-1.0>    Vignette correction strength; 0=off (default: 0)
                   --saturation=<0.5-2.0>  Saturation gain (default: 1.5)
+                  --upscale=<1.0-4.0>     Upscale factor; 1.0=off (default: 1.0)
+                  --upscale-quality=<s>   Upscale interpolation: bicubic|bilinear|nearest (default: bicubic)
 
                   --help, -h              Show this help
 

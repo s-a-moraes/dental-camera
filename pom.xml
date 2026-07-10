@@ -9,7 +9,7 @@
   <version>0.1.0</version>
   <packaging>jar</packaging>
   <name>dental-camera</name>
-  <description>Java 17 standalone host for the Fantronics USB endoscope.</description>
+  <description>Java 17 standalone host for the Fantronics USB endoscope (port of ros1_fantronics_endoscope).</description>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
@@ -70,7 +70,7 @@
               <shadedClassifierName>shaded</shadedClassifierName>
               <transformers>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                  <mainClass>com.ortoviva.camera.dental.app.SupercameraNode</mainClass>
+                  <mainClass>com.ortoviva.camera.dental.app.Launcher</mainClass>
                 </transformer>
               </transformers>
               <filters>
@@ -90,4 +90,52 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>dist-linux</id>
+      <build>
+        <plugins>
+          <plugin>
+            <artifactId>maven-assembly-plugin</artifactId>
+            <version>3.7.1</version>
+            <configuration>
+              <descriptors>
+                <descriptor>src/assembly/dist-linux.xml</descriptor>
+              </descriptors>
+            </configuration>
+            <executions>
+              <execution>
+                <phase>package</phase>
+                <goals><goal>single</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+
+    <profile>
+      <id>dist-windows</id>
+      <build>
+        <plugins>
+          <plugin>
+            <artifactId>maven-assembly-plugin</artifactId>
+            <version>3.7.1</version>
+            <configuration>
+              <descriptors>
+                <descriptor>src/assembly/dist-windows.xml</descriptor>
+              </descriptors>
+            </configuration>
+            <executions>
+              <execution>
+                <phase>package</phase>
+                <goals><goal>single</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

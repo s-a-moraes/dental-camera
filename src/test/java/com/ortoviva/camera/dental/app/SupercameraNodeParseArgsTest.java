@@ -17,6 +17,8 @@ class SupercameraNodeParseArgsTest {
         assertTrue(cfg.saveOnButton());
         assertEquals(Paths.get("captures"), cfg.outputDir());
         assertTrue(cfg.enhance().enabled());
+        assertEquals(1.0f, cfg.upscale());
+        assertEquals(0, cfg.upscaleQuality());
     }
 
     @Test
@@ -71,5 +73,32 @@ class SupercameraNodeParseArgsTest {
                 "--enhance=false", "--wb=true", "--sharpen=0.9"
         });
         assertFalse(cfg.enhance().enabled());
+    }
+
+    @Test
+    void upscaleFlags() {
+        var cfg = SupercameraNode.parseArgs(new String[]{
+                "--upscale=2.0", "--upscale-quality=bilinear"
+        });
+        assertEquals(2.0f, cfg.upscale());
+        assertEquals(1, cfg.upscaleQuality());
+        assertEquals(2.0f, cfg.enhance().upscale());
+        assertEquals(1, cfg.enhance().upscaleQuality());
+    }
+
+    @Test
+    void upscaleQualityNearest() {
+        var cfg = SupercameraNode.parseArgs(new String[]{
+                "--upscale-quality=nearest"
+        });
+        assertEquals(2, cfg.upscaleQuality());
+    }
+
+    @Test
+    void upscaleQualityInvalidDefaultsToBicubic() {
+        var cfg = SupercameraNode.parseArgs(new String[]{
+                "--upscale-quality=foo"
+        });
+        assertEquals(0, cfg.upscaleQuality());
     }
 }

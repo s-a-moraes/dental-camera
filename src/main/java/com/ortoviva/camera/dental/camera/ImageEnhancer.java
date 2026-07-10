@@ -36,9 +36,10 @@ import java.util.logging.Logger;
  *       1 = neutral, &gt;1 = more saturated, &lt;1 = desaturated.</li>
  * </ol>
  *
- * <p>WB and contrast are fused into a single per-pixel pass via a composed
- * 3-channel LUT, so the combined cost is one table lookup per channel per
- * pixel. Total pipeline cost at 640×480 is ~6 ms on a modern x86 CPU.</p>
+ * <p>WB, contrast, vignette and saturation are fused into a single per-pixel
+ * pass via a composed 3-channel LUT plus inline point operations, so the
+ * combined cost is one table lookup per channel per pixel. Total pipeline cost
+ * at 640×480 is ~6 ms on a modern x86 CPU.</p>
  */
 public final class ImageEnhancer implements AutoCloseable {
 
@@ -51,25 +52,45 @@ public final class ImageEnhancer implements AutoCloseable {
     static final float CONTRAST_HIGH  = 0.99f;
     static final int   SAMPLE_STRIDE  = 4;
     static final float GAMMA          = 0.85f;
-    static final float UPSCALE_FACTOR = 2.0f;
+
+    public static final int UPSCALE_BICUBIC  = 0;
+    public static final int UPSCALE_BILINEAR = 1;
+    public static final int UPSCALE_NEAREST  = 2;
 
     /** Enhancement configuration. */
     public record Config(boolean enabled, boolean wb, boolean contrast,
-                         float sharpen, float denoise) {
-        public static final Config OFF = new Config(false, false, false, 0f, 0f);
-        public static final Config DEFAULT = new Config(true, true, true, 0.5f, 0.3f);
+                         float sharpen, float denoise,
+                         float upscale, int upscaleQuality) {
+        public static final Config OFF = new Config(false, false, false, 0f, 0f, 1.0f, UPSCALE_BICUBIC);
+        public static final Config DEFAULT = new Config(true, true, true, 0.5f, 0.3f, 1.0f, UPSCALE_BICUBIC);
 
         public Config {
             sharpen = Math.max(0f, Math.min(1f, sharpen));
             denoise = Math.max(0f, Math.min(0.9f, denoise));
+            upscale = Math.max(1.0f, Math.min(4.0f, upscale));
+            if (upscaleQuality < 0 || upscaleQuality > 2) upscaleQuality = UPSCALE_BICUBIC;
+        }
+
+        public Config(boolean enabled, boolean wb, boolean contrast,
+                      float sharpen, float denoise) {
+            this(enabled, wb, contrast, sharpen, denoise, 1.0f, UPSCALE_BICUBIC);
         }
     }
 
     private static final int[] IDENTITY_LUT = buildIdentityLut();
+    private static final int[] GAMMA_LUT = buildGammaLut();
 
     private static int[] buildIdentityLut() {
         int[] lut = new int[256];
         for (int i = 0; i < 256; i++) lut[i] = i;
+        return lut;
+    }
+
+    private static int[] buildGammaLut() {
+        int[] lut = new int[256];
+        for (int i = 0; i < 256; i++) {
+            lut[i] = clamp((int) (255.0 * Math.pow(i / 255.0, 1.0 / GAMMA)));
+        }
         return lut;
     }
 
@@ -81,15 +102,25 @@ public final class ImageEnhancer implements AutoCloseable {
     private volatile boolean sharpenEnabled;
     private volatile float sharpenStrength;
     private volatile boolean denoiseEnabled;
-    private volatile float blendAlpha;          // 1 = no blend, <1 = IIR with prev
-    private volatile float vignetteStrength;    // 0 = off
-    private volatile float saturationGain = 1f; // 1 = neutral
+    private volatile float blendAlpha;
+    private volatile float vignetteStrength;
+    private volatile float saturationGain = 1f;
+    private volatile float upscaleFactor = 1.0f;
+    private volatile int upscaleQuality = UPSCALE_BICUBIC;
 
     private volatile boolean running = true;
     private final Thread worker;
+    private final Object lock = new Object();
 
     private BufferedImage prevFrame;
     private float wbGainR = 1f, wbGainG = 1f, wbGainB = 1f;
+
+    private final int[] histB = new int[256], histG = new int[256], histR = new int[256];
+    private final byte[][] combinedLut = new byte[3][256];
+
+    private byte[] blendBufA, blendBufB;
+    private int blendBufW, blendBufH;
+    private boolean blendUseA = true;
 
     public ImageEnhancer(Config cfg, Consumer<BufferedImage> onEnhanced) {
         this.wbEnabled = cfg.wb();
@@ -98,18 +129,20 @@ public final class ImageEnhancer implements AutoCloseable {
         this.sharpenStrength = cfg.sharpen();
         this.denoiseEnabled = cfg.denoise() > 0f;
         this.blendAlpha = 1f - cfg.denoise();
+        this.upscaleFactor = cfg.upscale();
+        this.upscaleQuality = cfg.upscaleQuality();
         this.onEnhanced = onEnhanced;
         this.worker = new Thread(this::runLoop, "image-enhancer");
         this.worker.setDaemon(true);
         this.worker.start();
     }
 
-    /** Drop a frame into the processing slot. The latest submitted frame wins. */
     public void submit(BufferedImage img) {
         pending.set(img);
+        synchronized (lock) {
+            lock.notifyAll();
+        }
     }
-
-    // ---- Runtime filter toggles ----
 
     public void setWbEnabled(boolean v)               { this.wbEnabled = v; }
     public void setContrastEnabled(boolean v)          { this.contrastEnabled = v; }
@@ -120,15 +153,20 @@ public final class ImageEnhancer implements AutoCloseable {
     public void setDenoiseStrength(float d)            { this.blendAlpha = 1f - Math.max(0f, Math.min(0.9f, d)); }
     public void setVignetteStrength(float s)           { this.vignetteStrength = Math.max(0f, Math.min(1f, s)); }
     public void setSaturationGain(float g)             { this.saturationGain = Math.max(0.5f, Math.min(2f, g)); }
+    public void setUpscaleFactor(float f)              { this.upscaleFactor = Math.max(1.0f, Math.min(4.0f, f)); }
+    public void setUpscaleQuality(int q)               { this.upscaleQuality = (q >= 0 && q <= 2) ? q : UPSCALE_BICUBIC; }
 
     private void runLoop() {
         while (running) {
             BufferedImage img = pending.getAndSet(null);
             if (img == null) {
-                try {
-                    Thread.sleep(1);
-                } catch (InterruptedException e) {
-                    break;
+                synchronized (lock) {
+                    if (!running) break;
+                    try {
+                        lock.wait(500);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -143,22 +181,26 @@ public final class ImageEnhancer implements AutoCloseable {
 
     private BufferedImage enhance(BufferedImage src) {
         BufferedImage work = ensureBgr(src);
-        if (wbEnabled || contrastEnabled) work = applyWbAndContrast(work);
+        boolean needsPointOps = wbEnabled || contrastEnabled
+                || vignetteStrength > 0f || saturationGain != 1f;
+        if (needsPointOps) work = applyPointOps(work);
         if (sharpenEnabled && sharpenStrength > 0f) work = applyUnsharp(work);
         if (denoiseEnabled && blendAlpha < 1f) work = applyTemporalBlend(work);
-        if (vignetteStrength > 0f) work = applyVignette(work);
-        if (saturationGain != 1f) work = applySaturation(work);
-        return upscale(work, UPSCALE_FACTOR);
+        if (upscaleFactor > 1.0f) work = upscale(work, upscaleFactor);
+        return work;
     }
 
-    private static BufferedImage upscale(BufferedImage src, float factor) {
+    private BufferedImage upscale(BufferedImage src, float factor) {
         int w = Math.round(src.getWidth() * factor);
         int h = Math.round(src.getHeight() * factor);
         if (w == src.getWidth() && h == src.getHeight()) return src;
         BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
         Graphics2D g = out.createGraphics();
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, switch (upscaleQuality) {
+            case UPSCALE_NEAREST  -> RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR;
+            case UPSCALE_BILINEAR -> RenderingHints.VALUE_INTERPOLATION_BILINEAR;
+            default               -> RenderingHints.VALUE_INTERPOLATION_BICUBIC;
+        });
         g.drawImage(src, 0, 0, w, h, null);
         g.dispose();
         return out;
@@ -178,16 +220,16 @@ public final class ImageEnhancer implements AutoCloseable {
     }
 
     /**
-     * Combined gray-world white balance + percentile contrast stretch, fused
-     * into a single per-pixel LUT pass. WB gains are EMA-smoothed across
-     * frames to avoid temporal flicker.
+     * Fused gray-world white balance + percentile contrast stretch + gamma +
+     * vignette correction + saturation boost in a single per-pixel pass.
+     * WB gains are EMA-smoothed across frames to avoid temporal flicker.
      */
-    private BufferedImage applyWbAndContrast(BufferedImage src) {
+    private BufferedImage applyPointOps(BufferedImage src) {
         int w = src.getWidth(), h = src.getHeight();
         byte[] srcPx = ((DataBufferByte) src.getRaster().getDataBuffer()).getData();
 
         long sumB = 0, sumG = 0, sumR = 0, count = 0;
-        int[] histB = new int[256], histG = new int[256], histR = new int[256];
+        for (int i = 0; i < 256; i++) { histB[i] = 0; histG[i] = 0; histR[i] = 0; }
 
         for (int y = 0; y < h; y += SAMPLE_STRIDE) {
             int rowStart = y * w * 3;
@@ -221,28 +263,63 @@ public final class ImageEnhancer implements AutoCloseable {
             lutB = lutG = lutR = IDENTITY_LUT;
         }
 
-        byte[][] combined = new byte[3][256];
+        float gR = wbGainR, gG = wbGainG, gB = wbGainB;
         for (int i = 0; i < 256; i++) {
-            int idxB = clamp((int) (i * wbGainB));
-            int idxG = clamp((int) (i * wbGainG));
-            int idxR = clamp((int) (i * wbGainR));
-            int valB = lutB[idxB] & 0xFF;
-            int valG = lutG[idxG] & 0xFF;
-            int valR = lutR[idxR] & 0xFF;
-            combined[0][i] = (byte) clamp(
-                    (int) (255.0 * Math.pow(valB / 255.0, 1.0 / GAMMA)));
-            combined[1][i] = (byte) clamp(
-                    (int) (255.0 * Math.pow(valG / 255.0, 1.0 / GAMMA)));
-            combined[2][i] = (byte) clamp(
-                    (int) (255.0 * Math.pow(valR / 255.0, 1.0 / GAMMA)));
+            int idxB = clamp((int) (i * gB));
+            int idxG = clamp((int) (i * gG));
+            int idxR = clamp((int) (i * gR));
+            combinedLut[0][i] = (byte) GAMMA_LUT[lutB[idxB] & 0xFF];
+            combinedLut[1][i] = (byte) GAMMA_LUT[lutG[idxG] & 0xFF];
+            combinedLut[2][i] = (byte) GAMMA_LUT[lutR[idxR] & 0xFF];
         }
+
+        byte[] cb = combinedLut[0], cg = combinedLut[1], cr = combinedLut[2];
 
         BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
         byte[] outPx = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
-        for (int i = 0; i < srcPx.length; i += 3) {
-            outPx[i]     = combined[0][srcPx[i] & 0xFF];
-            outPx[i + 1] = combined[1][srcPx[i + 1] & 0xFF];
-            outPx[i + 2] = combined[2][srcPx[i + 2] & 0xFF];
+
+        boolean doVignette = vignetteStrength > 0f;
+        boolean doSaturation = saturationGain != 1f;
+
+        if (!doVignette && !doSaturation) {
+            for (int i = 0; i < srcPx.length; i += 3) {
+                outPx[i]     = cb[srcPx[i] & 0xFF];
+                outPx[i + 1] = cg[srcPx[i + 1] & 0xFF];
+                outPx[i + 2] = cr[srcPx[i + 2] & 0xFF];
+            }
+            return out;
+        }
+
+        float cx = (w - 1) / 2f, cy = (h - 1) / 2f;
+        float invMaxDistSq = 1f / (cx * cx + cy * cy);
+        float vigStrength = vignetteStrength;
+        float satGain = saturationGain;
+        int idx = 0;
+        for (int y = 0; y < h; y++) {
+            float dy = y - cy;
+            for (int x = 0; x < w; x++) {
+                float dx = x - cx;
+                int b = cb[srcPx[idx] & 0xFF] & 0xFF;
+                int g = cg[srcPx[idx + 1] & 0xFF] & 0xFF;
+                int r = cr[srcPx[idx + 2] & 0xFF] & 0xFF;
+                if (doVignette) {
+                    float scale = Math.max(0f,
+                            1f - vigStrength * (dx * dx + dy * dy) * invMaxDistSq);
+                    b = (int) (b * scale);
+                    g = (int) (g * scale);
+                    r = (int) (r * scale);
+                }
+                if (doSaturation) {
+                    int gray = (r * 299 + g * 587 + b * 114 + 500) / 1000;
+                    b = clamp((int) (gray + satGain * (b - gray)));
+                    g = clamp((int) (gray + satGain * (g - gray)));
+                    r = clamp((int) (gray + satGain * (r - gray)));
+                }
+                outPx[idx]     = (byte) b;
+                outPx[idx + 1] = (byte) g;
+                outPx[idx + 2] = (byte) r;
+                idx += 3;
+            }
         }
         return out;
     }
@@ -263,65 +340,41 @@ public final class ImageEnhancer implements AutoCloseable {
     private BufferedImage applyTemporalBlend(BufferedImage src) {
         int w = src.getWidth(), h = src.getHeight();
         byte[] srcPx = ((DataBufferByte) src.getRaster().getDataBuffer()).getData();
+        int len = srcPx.length;
 
-        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
-        byte[] outPx = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
+        if (blendBufA == null || blendBufW != w || blendBufH != h) {
+            blendBufA = new byte[len];
+            blendBufB = new byte[len];
+            blendBufW = w;
+            blendBufH = h;
+            blendUseA = true;
+            System.arraycopy(srcPx, 0, blendBufA, 0, len);
+            BufferedImage first = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
+            byte[] firstPx = ((DataBufferByte) first.getRaster().getDataBuffer()).getData();
+            System.arraycopy(blendBufA, 0, firstPx, 0, len);
+            prevFrame = first;
+            return first;
+        }
 
-        if (prevFrame == null || prevFrame.getWidth() != w || prevFrame.getHeight() != h) {
-            System.arraycopy(srcPx, 0, outPx, 0, srcPx.length);
+        byte[] dst = blendUseA ? blendBufA : blendBufB;
+        if (prevFrame == null) {
+            System.arraycopy(srcPx, 0, dst, 0, len);
         } else {
             byte[] prevPx = ((DataBufferByte) prevFrame.getRaster().getDataBuffer()).getData();
             float a = blendAlpha;
             float b = 1f - a;
-            for (int i = 0; i < srcPx.length; i++) {
+            for (int i = 0; i < len; i++) {
                 int curr = srcPx[i] & 0xFF;
                 int prev = prevPx[i] & 0xFF;
-                outPx[i] = (byte) (a * curr + b * prev);
+                dst[i] = (byte) (a * curr + b * prev);
             }
         }
+
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
+        byte[] outPx = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
+        System.arraycopy(dst, 0, outPx, 0, len);
         prevFrame = out;
-        return out;
-    }
-
-    private BufferedImage applyVignette(BufferedImage src) {
-        int w = src.getWidth(), h = src.getHeight();
-        byte[] px = ((DataBufferByte) src.getRaster().getDataBuffer()).getData();
-        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
-        byte[] outPx = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
-        float cx = (w - 1) / 2f, cy = (h - 1) / 2f;
-        float invMaxDistSq = 1f / (cx * cx + cy * cy);
-        float strength = vignetteStrength;
-        int idx = 0;
-        for (int y = 0; y < h; y++) {
-            float dy = y - cy;
-            for (int x = 0; x < w; x++) {
-                float dx = x - cx;
-                float scale = 1f - strength * (dx * dx + dy * dy) * invMaxDistSq;
-                scale = Math.max(0f, scale);
-                outPx[idx]     = (byte) ((px[idx] & 0xFF) * scale);
-                outPx[idx + 1] = (byte) ((px[idx + 1] & 0xFF) * scale);
-                outPx[idx + 2] = (byte) ((px[idx + 2] & 0xFF) * scale);
-                idx += 3;
-            }
-        }
-        return out;
-    }
-
-    private BufferedImage applySaturation(BufferedImage src) {
-        int w = src.getWidth(), h = src.getHeight();
-        byte[] px = ((DataBufferByte) src.getRaster().getDataBuffer()).getData();
-        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
-        byte[] outPx = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
-        float gain = saturationGain;
-        for (int i = 0; i < px.length; i += 3) {
-            int b = px[i] & 0xFF;
-            int g = px[i + 1] & 0xFF;
-            int r = px[i + 2] & 0xFF;
-            int gray = (r * 299 + g * 587 + b * 114 + 500) / 1000;
-            outPx[i]     = (byte) clamp((int) (gray + gain * (b - gray)));
-            outPx[i + 1] = (byte) clamp((int) (gray + gain * (g - gray)));
-            outPx[i + 2] = (byte) clamp((int) (gray + gain * (r - gray)));
-        }
+        blendUseA = !blendUseA;
         return out;
     }
 
@@ -362,6 +415,9 @@ public final class ImageEnhancer implements AutoCloseable {
     @Override
     public void close() {
         running = false;
+        synchronized (lock) {
+            lock.notifyAll();
+        }
         worker.interrupt();
         try {
             worker.join(500);

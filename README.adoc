@@ -11,11 +11,11 @@ This project provides a Java 17 host for the *Geek szitman "supercamera"* (USB I
 
 Because this hardware lacks standard USB Video Class (UVC) descriptors, native Linux modules like `uvcvideo` ignore it completely. Instead of standard UVC, the camera utilises a proprietary handshake protocol and transmits custom packets containing raw JPEG frames. This project reverse-engineers that protocol, handling the initialisation and packet decoding to make the camera usable within a desktop environment.
 
-Two entry points are provided:
-- **`DentalCameraFxApp`** — JavaFX GUI with live preview, brightness control,
-  per-filter toggles, capture-to-disk, and thumbnail gallery.
-- **`SupercameraNode`** — headless CLI that serves the raw stream as MJPEG over
-  HTTP, viewable directly in any browser.
+The shaded uber-jar provides two modes via the `Launcher` entry point:
+- **GUI mode** (default) — JavaFX live preview, brightness control, per-filter
+  toggles, capture-to-disk, and thumbnail gallery.
+- **Headless mode** (`--http`) — serves the raw stream as MJPEG over HTTP,
+  viewable directly in any browser.
 
 == Device Specifications
 
@@ -112,21 +112,64 @@ classifier so both are available.
 
 Only *one* third-party dependency is added: https://github.com/usb4java/usb4java[usb4java] 1.3.0 (a JNI binding over libusb). Everything else — JPEG codec, HTTP MJPEG server, JavaFX UI, logging — uses the JDK only.
 
+=== Distribution Packages
+
+Build a platform-specific distributable archive:
+
+[source,bash]
+----
+# On Linux:
+mvn package -P dist-linux
+# -> target/dental-camera-0.1.0-linux.tar.gz
+
+# On Windows (build on Windows):
+mvn package -P dist-windows
+# -> target/dental-camera-0.1.0-windows.zip
+----
+
+The archive contains:
+
+dental-camera-0.1.0/
+├── dental-camera              # GUI launcher (Linux) / .bat (Windows)
+├── dental-camera-headless     # MJPEG server launcher (Linux) / .bat (Windows)
+├── lib/
+│   └── dental-camera.jar      # shaded uber-jar
+└── README.adoc
+
+Usage after extracting:
+
+[source,bash]
+----
+./dental-camera                       # launch GUI (default)
+./dental-camera-headless              # launch MJPEG server (--http)
+./dental-camera-headless --help       # full option list
+----
+
+[NOTE]
+====
+The GUI requires a JDK that bundles JavaFX (Liberica, ZuluFX, or Oracle JDK).
+The headless server works on any JDK 17+. The launcher scripts detect a missing
+JavaFX and print a helpful message.
+====
+
 === Run (Headless CLI)
 
 [source,bash]
 ----
 # Auto-detect by VID/PID (recommended):
-java -jar target/dental-camera-0.1.0-shaded.jar
+java -jar target/dental-camera-0.1.0-shaded.jar --http
 
 # Pin to a specific bus/device (from `lsusb | grep 2ce3:3828`):
-java -jar target/dental-camera-0.1.0-shaded.jar --bus=1 --device=9 --camera-name=cam
+java -jar target/dental-camera-0.1.0-shaded.jar --http --bus=1 --device=9 --camera-name=cam
 
 # Capture stills to a custom dir on hardware button press:
-java -jar target/dental-camera-0.1.0-shaded.jar --output-dir=./photos
+java -jar target/dental-camera-0.1.0-shaded.jar --http --output-dir=./photos
 
 # Disable enhancement for raw-forward mode:
-java -jar target/dental-camera-0.1.0-shaded.jar --enhance=false
+java -jar target/dental-camera-0.1.0-shaded.jar --http --enhance=false
+
+# Upscale 2× with bilinear interpolation (faster than bicubic):
+java -jar target/dental-camera-0.1.0-shaded.jar --http --upscale=2.0 --upscale-quality=bilinear
 ----
 
 Then open http://localhost:8080/ in a browser to view the live stream.
@@ -140,11 +183,11 @@ Press the *hardware button* on the device to save a JPEG to `--output-dir` (defa
 mvn javafx:run
 ----
 
-Or from the fat jar:
+Or from the fat jar (default mode, no flag needed):
 
 [source,bash]
 ----
-java -jar target/dental-camera-0.1.0-shaded.jar --gui
+java -jar target/dental-camera-0.1.0-shaded.jar
 ----
 
 The JavaFX window has three panels:
@@ -173,15 +216,16 @@ The JavaFX window has three panels:
 
 On **4K monitors** (width ≥ 3840), the UI auto-scales 2.5× for readable text and controls.
 
-=== Options (CLI)
+=== Options
 
 [cols="2,1,3", options="header"]
 |===
 | Flag | Default | Meaning
+| `--http` | | Run in headless (MJPEG HTTP server) mode. Omit for the default GUI mode.
 | `--bus=<n>` | auto | USB bus number
 | `--device=<n>` | auto | USB device address
 | `--camera-name=<str>` | `cam` | Name used in log lines and capture filenames
-| `--http-port=<n>` | `8080` | MJPEG HTTP server port
+| `--http-port=<n>` | `8080` | MJPEG HTTP server port (headless only)
 | `--save-on-button=<bool>` | `true` | Save a JPEG on hardware button press (rising-edge debounced).
 | `--output-dir=<path>` | `./captures` | Directory for captured frames.
 | `--enhance=<bool>` | `true` | Master toggle for the enhancement pipeline.
@@ -191,6 +235,8 @@ On **4K monitors** (width ≥ 3840), the UI auto-scales 2.5× for readable text 
 | `--denoise=<0.0-0.9>` | `0.3` | Temporal IIR denoise strength; `0` = off.
 | `--vignette=<0.0-1.0>` | `0` | Vignette correction strength; `0` = off.
 | `--saturation=<0.5-2.0>` | `1.5` | Saturation gain (`1.0` = neutral).
+| `--upscale=<1.0-4.0>` | `1.0` | Upscale factor; `1.0` = off (no upscale).
+| `--upscale-quality=<s>` | `bicubic` | Upscale interpolation: `bicubic`, `bilinear`, or `nearest`.
 | `--help`, `-h` | | Show usage
 |===
 
@@ -200,7 +246,7 @@ The enhancement pipeline runs on a dedicated thread, decoupled from the USB spin
 loop so filter cost never affects stream FPS. The latest raw frame is pulled
 from an atomic slot, processed, and delivered to the display/MJPEG sink.
 
-Filters (all JDK, no OpenCV, ~6 ms/frame at 640×480):
+Filters (all JDK, no OpenCV, ~6 ms/frame at 640×480 on a modern CPU):
 
 1. *Gray-world auto white balance* — corrects the blue LED cast typical of
    endoscope LEDs. Per-frame gain computation with EMA smoothing (α=0.8) to
@@ -216,10 +262,22 @@ Filters (all JDK, no OpenCV, ~6 ms/frame at 640×480):
 6. *Saturation boost* — multiplies (pixel - gray) by a gain factor.
    Controlled by `--saturation` (0.5-2.0, default 1.5).
 
-WB and contrast are fused into a single per-pixel LUT pass (one table lookup
-per channel per pixel). Disable filters individually with `--wb=false`,
-`--contrast=false`, etc. Use `--enhance=false` for a true bypass
-(byte-for-byte identical to the non-enhanced path, zero added latency).
+WB, contrast, vignette and saturation are fused into a single per-pixel pass
+(one table lookup + optional inline point ops per channel per pixel). A
+pre-computed gamma LUT eliminates per-frame `Math.pow()` calls. The temporal
+IIR blend uses double-buffered pre-allocated byte arrays, and the histogram
+and combined-LUT arrays are reused across frames to minimize garbage-collection
+pressure. The decoder and enhancer worker threads use wait/notify signaling
+instead of polling, so idle threads consume almost no CPU. Disable filters
+individually with `--wb=false`, `--contrast=false`, etc. Use `--enhance=false`
+for a true bypass (byte-for-byte identical to the non-enhanced path, zero added
+latency).
+
+Set `--upscale=1.0` (the default) to skip the upscale step entirely. Use
+`--upscale=2.0` for 2× bicubic upscaling, or `--upscale=2.0
+--upscale-quality=bilinear` for a faster but slightly softer upscale. On older
+hardware (e.g. single-core Athlon 64), leaving `--upscale=1.0` is recommended
+and yields smooth 30 FPS even with all filters enabled.
 
 ---
 
@@ -230,11 +288,13 @@ per channel per pixel). Disable filters individually with `--wb=false`,
 com.ortoviva.camera.dental
 ├── app/                         ← entry points
 │   ├── DentalCameraFxApp.java       JavaFX GUI
+│   ├── Launcher.java                routes --gui flag
 │   └── SupercameraNode.java         headless CLI
 ├── camera/                      ← camera control & image pipeline
 │   ├── EndoscopeCamera.java         controller / spin loop
+│   ├── FrameDecoder.java            async JPEG → BufferedImage decoder
 │   ├── FrameSaver.java              async JPEG writer
-│   └── ImageEnhancer.java           WB + contrast + sharpen + denoise + vignette + saturation
+│   └── ImageEnhancer.java           fused per-pixel filter pipeline + upscale
 ├── device/                      ← USB transport & protocol
 │   ├── UppCamera.java               UPP frame parser / JPEG reassembler
 │   └── UsbSupercamera.java          libusb wrapper
@@ -248,29 +308,30 @@ com.ortoviva.camera.dental
 
 The pipeline, from USB wire to browser / JavaFX display, is:
 
-----
-UsbSupercamera  →  UppCamera  →  EndoscopeCamera  →  ImageEnhancer (async)
-    (bulk IN)     (UPP parser/        (corruption         (wb/contrast/
-                JPEG reassembler)      filter)           sharpen/denoise/
-                                                          vignette/sat)
-                                          |
-                                   MjpegHttpServer
-                                  (browser-viewable)
-                                          |
-                                   DentalCameraFxApp
-                                  (JavaFX live view)
-----
+ ----
+UsbSupercamera  →  UppCamera  →  EndoscopeCamera  →  FrameDecoder  →  ImageEnhancer (async)
+    (bulk IN)     (UPP parser/        (corruption         (async JPEG      (fused per-pixel
+                 JPEG reassembler)      filter)            decoder)         filter chain)
+                                         |
+                                  MjpegHttpServer
+                                 (browser-viewable)
+                                         |
+                                  DentalCameraFxApp
+                                 (JavaFX live view)
+ ----
 
 [cols="1,3", options="header"]
 |===
 | Class | Package | Responsibility
 | `UsbSupercamera` | `device` | libusb wrapper. Opens device by VID/PID or bus/address, claims interfaces, sends streaming init sequence, exposes a `update()` bulk-read loop.
 | `UppCamera` | `device` | Stateful UPP frame parser. Strips USB and camera headers, accumulates payload bytes by FID, emits completed JPEG buffers. Handles rising-edge debounce of the hardware button.
-| `EndoscopeCamera` | `camera` | Top-level controller. Drives the USB spin loop, decodes JPEG, applies corruption filter (min size, dimension stability, darkness check), routes to enhancer or raw sink, tracks FPS, auto-recovers after 10 consecutive drops.
-| `ImageEnhancer` | `camera` | Async enhancement worker. Daemon thread with latest-wins `AtomicReference` slot. Applies WB+contrast LUT, unsharp mask (`ConvolveOp`), temporal IIR blend, vignette correction, and saturation boost. All filters are individually toggleable at runtime.
+| `EndoscopeCamera` | `camera` | Top-level controller. Drives the USB spin loop, decodes JPEG, applies corruption filter (min size, dimension stability, stride-4 sampled darkness check), routes to enhancer or raw sink, tracks FPS, auto-recovers after 10 consecutive drops.
+| `ImageEnhancer` | `camera` | Async enhancement worker. Daemon thread with latest-wins `AtomicReference` slot + wait/notify idle signaling. Fused single-pass WB+contrast+gamma+vignette+saturation via pre-computed 3-channel LUT and inline point ops, unsharp mask (`ConvolveOp`), double-buffered temporal IIR blend, and configurable upscale (bicubic/bilinear/nearest). Pre-allocated histogram/LUT arrays eliminate per-frame garbage. All filters are individually toggleable at runtime.
+| `FrameDecoder` | `camera` | Async JPEG decoder. Daemon thread with latest-wins slot + wait/notify. Decodes JPEG bytes to `BufferedImage` via `ImageIO`; never blocks the USB spin loop.
 | `MjpegHttpServer` | `server` | JDK `com.sun.net.httpserver` wrapper. Serves `multipart/x-mixed-replace` MJPEG to any number of browser clients.
 | `FrameSaver` | `camera` | Background JPEG writer. Bounded queue (capacity 8) on a daemon thread; drops oldest pending save on overflow rather than blocking the spin loop.
 | `ThrottledLogger` | `util` | Key-based rate limiter for log messages; equivalent to ROS `ROS_WARN_THROTTLE`.
+| `Launcher` | `app` | Entry-point router. Defaults to `DentalCameraFxApp` (GUI); `--http` switches to `SupercameraNode` (headless).
 | `SupercameraNode` | `app` | Headless entry point. Parses CLI flags, wires all components, runs spin loop, registers shutdown hook.
 | `DentalCameraFxApp` | `app` | JavaFX entry point. Provides live preview, brightness slider, per-filter toggles, capture-to-disk with brightness applied, thumbnail gallery, and keyboard shortcuts.
 |===
@@ -310,4 +371,5 @@ Assembled buffers are validated before delivery (`UppCamera.validateFrameBuffer`
 
 * Minimum decoded dimensions: 160×120
 * Size must remain within ±10% of the first good frame's dimensions
-* At least 5% of pixels must have non-zero luminance (darkness check)
+* At least 5% of pixels must have non-zero luminance (darkness check uses
+  stride-4 sampling, ~16× faster than a full-frame scan)

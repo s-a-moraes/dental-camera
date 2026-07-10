@@ -7,13 +7,11 @@ import com.ortoviva.camera.dental.util.ThrottledLogger;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
 import java.awt.image.Raster;
-import java.io.ByteArrayInputStream;
-import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-
-import javax.imageio.ImageIO;
 
 public final class EndoscopeCamera implements AutoCloseable {
 
@@ -28,7 +26,10 @@ public final class EndoscopeCamera implements AutoCloseable {
     private final Consumer<byte[]> jpegSink;
     private final FrameSaver frameSaver;
     private final Runnable captureCallback;
+    private FrameDecoder frameDecoder;
     private ImageEnhancer enhancer;
+    private final Consumer<byte[]> guiJpegSink;
+    private final Consumer<BufferedImage> enhancedDisplaySink;
 
     private volatile byte[] lastGoodJpeg;
 
@@ -36,10 +37,41 @@ public final class EndoscopeCamera implements AutoCloseable {
     private int expectedHeight = 0;
     private volatile boolean active = false;
     private volatile boolean enhancementEnabled = false;
-    private int frameCount = 0;
-    private int corruptedCount = 0;
-    private long lastStatsNanos = System.nanoTime();
-    private int consecutiveDrops = 0;
+    private final AtomicInteger frameCount = new AtomicInteger(0);
+    private final AtomicInteger corruptedCount = new AtomicInteger(0);
+    private final AtomicLong lastStatsNanos = new AtomicLong(System.nanoTime());
+    private final AtomicInteger consecutiveDrops = new AtomicInteger(0);
+    private static final int STABILIZE_FRAMES = 30;
+    private int stableFrames;
+
+    public EndoscopeCamera(String name, int busNum, int devAddr,
+                           Consumer<BufferedImage> rawSink,
+                           Consumer<byte[]> jpegSink,
+                           FrameSaver frameSaver,
+                           ImageEnhancer.Config enhanceConfig,
+                           Runnable captureCallback,
+                           Consumer<byte[]> guiJpegSink,
+                           Consumer<BufferedImage> enhancedDisplaySink) {
+        this.name = name;
+        this.rawSink = rawSink;
+        this.jpegSink = jpegSink;
+        this.frameSaver = frameSaver;
+        this.captureCallback = captureCallback;
+        this.guiJpegSink = guiJpegSink;
+        this.enhancedDisplaySink = enhancedDisplaySink;
+
+        try {
+            initUsb(busNum, devAddr);
+            initUppHandler();
+            initEnhancer(enhanceConfig);
+            initDecoder();
+            active = true;
+            logInitInfo();
+        } catch (Exception e) {
+            LOG.log(Level.SEVERE, "[" + name + "] init failed: " + e.getMessage(), e);
+            active = false;
+        }
+    }
 
     public EndoscopeCamera(String name, int busNum, int devAddr,
                            Consumer<BufferedImage> rawSink,
@@ -47,22 +79,7 @@ public final class EndoscopeCamera implements AutoCloseable {
                            FrameSaver frameSaver,
                            ImageEnhancer.Config enhanceConfig,
                            Runnable captureCallback) {
-        this.name = name;
-        this.rawSink = rawSink;
-        this.jpegSink = jpegSink;
-        this.frameSaver = frameSaver;
-        this.captureCallback = captureCallback;
-
-        try {
-            initUsb(busNum, devAddr);
-            initUppHandler();
-            initEnhancer(enhanceConfig);
-            active = true;
-            logInitInfo();
-        } catch (Exception e) {
-            LOG.log(Level.SEVERE, "[" + name + "] init failed: " + e.getMessage(), e);
-            active = false;
-        }
+        this(name, busNum, devAddr, rawSink, jpegSink, frameSaver, enhanceConfig, captureCallback, null, null);
     }
 
     public EndoscopeCamera(String name, int busNum, int devAddr,
@@ -90,6 +107,10 @@ public final class EndoscopeCamera implements AutoCloseable {
         LOG.info(String.format("[%s] Enhancement ready: wb=%b contrast=%b sharpen=%.2f denoise=%.2f",
                 name, enhanceConfig.wb(), enhanceConfig.contrast(),
                 enhanceConfig.sharpen(), enhanceConfig.denoise()));
+    }
+
+    private void initDecoder() {
+        this.frameDecoder = new FrameDecoder(this::onDecodedFrame);
     }
 
     private void logInitInfo() {
@@ -123,7 +144,7 @@ public final class EndoscopeCamera implements AutoCloseable {
     public boolean update() {
         if (!active) return false;
 
-        if (consecutiveDrops > 10) {
+        if (consecutiveDrops.get() > 10) {
             LOG.warning(String.format(
                     "[%s] Too many consecutive dropped frames, attempting recovery...", name));
             if (usb != null) {
@@ -134,7 +155,7 @@ public final class EndoscopeCamera implements AutoCloseable {
                     usb.close();
                     usb = new UsbSupercamera(bus, addr);
                     usb.addHandler(upp::handleUppFrame);
-                    consecutiveDrops = 0;
+                    consecutiveDrops.set(0);
                     LOG.info(String.format("[%s] Camera reset completed", name));
                 } catch (Exception e) {
                     LOG.log(Level.SEVERE, String.format(
@@ -180,53 +201,129 @@ public final class EndoscopeCamera implements AutoCloseable {
     public void setDenoiseStrength(float d)          { if (enhancer != null) enhancer.setDenoiseStrength(d); }
     public void setVignetteStrength(float s)         { if (enhancer != null) enhancer.setVignetteStrength(s); }
     public void setSaturationGain(float g)           { if (enhancer != null) enhancer.setSaturationGain(g); }
+    public void setUpscaleFactor(float f)            { if (enhancer != null) enhancer.setUpscaleFactor(f); }
+    public void setUpscaleQuality(int q)             { if (enhancer != null) enhancer.setUpscaleQuality(q); }
+
+    public byte[] getLastGoodJpeg() { return lastGoodJpeg; }
 
     /**
-     * Frame ingress pipeline: decode JPEG, check corruption, save original bytes
-     * for button capture, route to HTTP server (jpegSink) / enhancer / rawSink.
-     * Runs on the USB spin thread.
+     * Parse JPEG width/height from SOF markers (SOF0/SOF1/SOF2) without
+     * performing a full decode.  Returns {@code int[]{w, h}} or {@code null}
+     * on any parse failure (~0.01ms).
+     */
+    static int[] parseJpegDimensions(byte[] jpeg) {
+        if (jpeg == null || jpeg.length < 4) return null;
+        if ((jpeg[0] & 0xFF) != 0xFF || (jpeg[1] & 0xFF) != 0xD8) return null;
+        int i = 2;
+        while (i + 3 < jpeg.length) {
+            if ((jpeg[i] & 0xFF) != 0xFF) return null;
+            int marker = jpeg[i + 1] & 0xFF;
+            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+                if (i + 9 >= jpeg.length) return null;
+                int h = ((jpeg[i + 5] & 0xFF) << 8) | (jpeg[i + 6] & 0xFF);
+                int w = ((jpeg[i + 7] & 0xFF) << 8) | (jpeg[i + 8] & 0xFF);
+                return new int[]{w, h};
+            }
+            if (marker == 0xD9 || marker == 0xDA) return null;
+            int segLen = ((jpeg[i + 2] & 0xFF) << 8) | (jpeg[i + 3] & 0xFF);
+            if (segLen < 2) return null;
+            i += 2 + segLen;
+        }
+        return null;
+    }
+
+    /**
+     * Frame ingress pipeline: route raw JPEG bytes to HTTP server, then
+     * dispatch to either a lightweight path (no ImageIO.decode) or the full
+     * decoder thread.
+     * <p>
+     * <b>Lightweight path</b> (enhancement OFF + GUI mode): parse dimensions
+     * from JPEG headers (~0.01ms), run size corruption checks, store
+     * {@code lastGoodJpeg}, and send bytes to the native-codec display sink.
+     * No {@code rawSink} is called, so {@code latestBufferedImage} remains
+     * stale and captures must decode on-demand from {@link #getLastGoodJpeg()}.
+     * <p>
+     * <b>Full path</b> (enhancement ON or headless): submit to
+     * {@link FrameDecoder} for a full ImageIO decode, then route through the
+     * enhancer or directly to sinks.
      */
     private void onFrame(byte[] jpegBytes) {
-        BufferedImage img = decode(jpegBytes);
+        if (jpegSink != null) jpegSink.accept(jpegBytes);
+
+        boolean lightweight = guiJpegSink != null && !enhancementEnabled;
+
+        if (lightweight) {
+            int[] dims = parseJpegDimensions(jpegBytes);
+            if (dims != null && !isTooSmall(dims[0], dims[1])
+                    && !hasUnexpectedSize(dims[0], dims[1])) {
+                stableFrames++;
+                consecutiveDrops.set(0);
+                lastGoodJpeg = jpegBytes;
+                guiJpegSink.accept(jpegBytes);
+                updateStats();
+            } else {
+                stableFrames = 0;
+                corruptedCount.incrementAndGet();
+                int drops = consecutiveDrops.incrementAndGet();
+                THROTTLE.warn("drop:" + name, 1.0,
+                        "[%s] dropped corrupted frame (%d consecutive drops)",
+                        name, drops);
+            }
+        } else {
+            if (frameDecoder != null) {
+                frameDecoder.submit(jpegBytes);
+            }
+        }
+    }
+
+    /**
+     * Called on the decoder worker thread when a JPEG frame has been decoded.
+     * Handles corruption checks, stats, and routing to enhancer, rawSink, or
+     * guiJpegSink.
+     * <p>
+     * When enhancement is OFF and a {@code guiJpegSink} is present (GUI mode),
+     * the raw JPEG bytes are sent directly to the GUI for native-codec display
+     * while the decoded BufferedImage is still kept for the capture buffer.
+     * When enhancement is ON, the enhancer feeds the processed image to rawSink
+     * as before.
+     */
+    private void onDecodedFrame(byte[] jpegBytes, BufferedImage img) {
         if (img == null || isCorrupted(img)) {
-            corruptedCount++;
-            consecutiveDrops++;
+            stableFrames = 0;
+            corruptedCount.incrementAndGet();
+            int drops = consecutiveDrops.incrementAndGet();
             THROTTLE.warn("drop:" + name, 1.0,
                     "[%s] dropped corrupted frame (%d consecutive drops)",
-                    name, consecutiveDrops);
+                    name, drops);
             return;
         }
-        consecutiveDrops = 0;
+        stableFrames++;
+        consecutiveDrops.set(0);
 
         lastGoodJpeg = jpegBytes;
-        if (jpegSink != null) jpegSink.accept(jpegBytes);
 
         if (enhancer != null && enhancementEnabled) {
             enhancer.submit(img);
-        } else if (rawSink != null) {
-            rawSink.accept(img);
+        } else {
+            if (rawSink != null) rawSink.accept(img);
+            if (guiJpegSink != null) guiJpegSink.accept(jpegBytes);
         }
 
         updateStats();
     }
 
     private void onEnhancedFrame(BufferedImage enhanced) {
+        if (enhancedDisplaySink != null) enhancedDisplaySink.accept(enhanced);
         if (rawSink != null) rawSink.accept(enhanced);
-    }
-
-    private static BufferedImage decode(byte[] bytes) {
-        try {
-            return ImageIO.read(new ByteArrayInputStream(bytes));
-        } catch (IOException e) {
-            return null;
-        }
     }
 
     private boolean isCorrupted(BufferedImage img) {
         if (img == null) return true;
         int w = img.getWidth();
         int h = img.getHeight();
-        return isTooSmall(w, h) || hasUnexpectedSize(w, h) || isTooDark(img, w, h);
+        if (isTooSmall(w, h) || hasUnexpectedSize(w, h)) return true;
+        if (stableFrames < STABILIZE_FRAMES && isTooDark(img, w, h)) return true;
+        return false;
     }
 
     private boolean isTooSmall(int w, int h) {
@@ -270,20 +367,25 @@ public final class EndoscopeCamera implements AutoCloseable {
         if (raster.getDataBuffer() instanceof DataBufferByte db && bands == 3) {
             byte[] px = db.getData();
             long nz = 0;
-            for (int i = 0; i + 2 < px.length; i += 3) {
-                int r = px[i] & 0xFF;
-                int g = px[i + 1] & 0xFF;
-                int b = px[i + 2] & 0xFF;
-                int gray = (r * 299 + g * 587 + b * 114 + 500) / 1000;
-                if (gray > 0) nz++;
+            int rowStride = w * 3;
+            for (int y = 0; y < h; y += 4) {
+                int rowStart = y * rowStride;
+                for (int x = 0; x < w; x += 4) {
+                    int idx = rowStart + x * 3;
+                    int r = px[idx] & 0xFF;
+                    int g = px[idx + 1] & 0xFF;
+                    int b = px[idx + 2] & 0xFF;
+                    int gray = (r * 299 + g * 587 + b * 114 + 500) / 1000;
+                    if (gray > 0) nz++;
+                }
             }
-            return nz;
+            return nz * 16;
         }
         long nz = 0;
         int[] row = new int[w];
-        for (int y = 0; y < h; y++) {
+        for (int y = 0; y < h; y += 4) {
             img.getRGB(0, y, w, 1, row, 0, w);
-            for (int x = 0; x < w; x++) {
+            for (int x = 0; x < w; x += 4) {
                 int rgb = row[x];
                 int r = (rgb >> 16) & 0xFF;
                 int g = (rgb >> 8) & 0xFF;
@@ -292,27 +394,32 @@ public final class EndoscopeCamera implements AutoCloseable {
                 if (gray > 0) nz++;
             }
         }
-        return nz;
+        return nz * 16;
     }
 
     private void updateStats() {
-        frameCount++;
+        int fc = frameCount.incrementAndGet();
         long now = System.nanoTime();
-        double elapsed = (now - lastStatsNanos) / 1e9;
-        if (elapsed >= 5.0) {
-            double fps = frameCount / elapsed;
-            double corruptionRate = (corruptedCount * 100.0) / Math.max(1, frameCount);
+        long then = lastStatsNanos.get();
+        double elapsed = (now - then) / 1e9;
+        if (elapsed >= 5.0 && lastStatsNanos.compareAndSet(then, now)) {
+            int cc = corruptedCount.get();
+            double fps = fc / elapsed;
+            double corruptionRate = (cc * 100.0) / Math.max(1, fc);
             LOG.info(String.format("[%s] Stats: %.1f FPS, %.1f%% corrupted (%d/%d)",
-                    name, fps, corruptionRate, corruptedCount, frameCount));
-            frameCount = 0;
-            corruptedCount = 0;
-            lastStatsNanos = now;
+                    name, fps, corruptionRate, cc, fc));
+            frameCount.addAndGet(-fc);
+            corruptedCount.addAndGet(-cc);
         }
     }
 
     @Override
     public void close() {
         active = false;
+        if (frameDecoder != null) {
+            frameDecoder.close();
+            frameDecoder = null;
+        }
         if (enhancer != null) {
             enhancer.close();
             enhancer = null;

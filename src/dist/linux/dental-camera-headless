@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# dental-camera-headless — launch the MJPEG HTTP server (Linux)
+set -euo pipefail
+
+APP_JAR="$(cd "$(dirname "$0")" && pwd)/lib/dental-camera.jar"
+JAVA_HOME="${JAVA_HOME:-}"
+JAVA_CMD=""
+
+# --- Locate a suitable java ---
+if [ -n "$JAVA_HOME" ]; then
+  JAVA_CMD="$JAVA_HOME/bin/java"
+elif command -v java &>/dev/null; then
+  JAVA_CMD="java"
+else
+  echo "ERROR: Java 17+ not found. Install a JDK and set JAVA_HOME." >&2
+  exit 1
+fi
+
+# --- Check version ---
+JAVA_VER=$("$JAVA_CMD" -version 2>&1 | head -1 | sed 's/.*version "//; s/[^0-9].*//')
+if [ "$JAVA_VER" -lt 17 ] 2>/dev/null; then
+  echo "ERROR: Java 17+ required, found $("$JAVA_CMD" -version 2>&1 | head -1)" >&2
+  exit 1
+fi
+
+exec "$JAVA_CMD" -jar "$APP_JAR" --http "$@"

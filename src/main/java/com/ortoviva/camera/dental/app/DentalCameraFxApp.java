@@ -20,7 +20,9 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ProgressIndicator;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Slider;
+import javafx.scene.control.SplitPane;
 
+import javafx.scene.effect.ColorAdjust;
 import javafx.scene.layout.HBox;
 import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
@@ -41,6 +43,8 @@ import javafx.util.Duration;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -59,6 +63,7 @@ public class DentalCameraFxApp extends Application {
     private static final int THUMB_WIDTH = 150;
     private static final String PREF_OUTPUT_DIR = "outputDir";
     private static final String PREF_BRIGHTNESS = "brightness";
+    private static final String PREF_ENHANCEMENT = "enhancementEnabled";
     private volatile double brightness = 1.0;
 
     private double uiScale = 1.0;
@@ -84,6 +89,12 @@ public class DentalCameraFxApp extends Application {
     private final Preferences prefs = Preferences.userNodeForPackage(DentalCameraFxApp.class);
     private volatile boolean showingCaptured = false;
 
+    private final ColorAdjust brightnessEffect = new ColorAdjust();
+    private WritableImage cachedFxImage;
+    private int cachedW = -1, cachedH = -1;
+    private int[][] pixelBuffers = new int[2][];
+    private int pixelBufferIdx = 0;
+
     @Override
     public void start(Stage primaryStage) {
         Rectangle2D screenBounds = Screen.getPrimary().getBounds();
@@ -94,6 +105,7 @@ public class DentalCameraFxApp extends Application {
 
         imageView = new ImageView();
         imageView.setPreserveRatio(true);
+        imageView.setEffect(brightnessEffect);
 
         centerPane = new StackPane(imageView);
         centerPane.setStyle("-fx-background-color: #2b2b2b;");
@@ -105,14 +117,18 @@ public class DentalCameraFxApp extends Application {
         imageView.fitHeightProperty().bind(centerPane.heightProperty());
 
         brightness = prefs.getDouble(PREF_BRIGHTNESS, 1.0);
+        brightnessEffect.setBrightness(brightness - 1.0);
 
         VBox leftPanel = createControlPanel();
         VBox rightPanel = createThumbnailPanel();
 
+        SplitPane splitPane = new SplitPane(centerPane, rightPanel);
+        splitPane.setDividerPosition(0, 0.82);
+        SplitPane.setResizableWithParent(rightPanel, Boolean.TRUE);
+
         BorderPane root = new BorderPane();
         root.setLeft(leftPanel);
-        root.setCenter(centerPane);
-        root.setRight(rightPanel);
+        root.setCenter(splitPane);
 
         this.primaryStage = primaryStage;
 
@@ -126,7 +142,9 @@ public class DentalCameraFxApp extends Application {
                 + "{ -fx-background-color: #444; -fx-background-radius: 4; }"
                 + ".scroll-bar .increment-arrow, .scroll-bar .decrement-arrow "
                 + "{ -fx-background-color: #aaa; }"
-                + ".scroll-bar .track { -fx-background-color: #333; -fx-background-radius: 4; }");
+                + ".scroll-bar .track { -fx-background-color: #333; -fx-background-radius: 4; }"
+                + ".split-pane { -fx-background-color: #2b2b2b; -fx-border-width: 0; }"
+                + ".split-pane .split-pane-divider { -fx-background-color: #444; -fx-padding: 2; }");
         scene.getAccelerators().put(
                 new KeyCodeCombination(KeyCode.SPACE), this::onCapture);
         scene.getAccelerators().put(
@@ -151,12 +169,16 @@ public class DentalCameraFxApp extends Application {
         primaryStage.show();
 
         AnimationTimer timer = new AnimationTimer() {
+            private long lastRenderNanos = 0;
+            private static final long MIN_FRAME_NS = 33_000_000L;
             @Override
             public void handle(long now) {
                 if (showingCaptured) return;
+                if (now - lastRenderNanos < MIN_FRAME_NS) return;
                 Image freshFrame = latestFrame.getAndSet(null);
                 if (freshFrame != null) {
                     imageView.setImage(freshFrame);
+                    lastRenderNanos = now;
                 }
             }
         };
@@ -164,41 +186,66 @@ public class DentalCameraFxApp extends Application {
 
         imageView.setOnMouseClicked(e -> showingCaptured = false);
 
-        // Runs on the USB spin thread. brightness is applied here (before
-        // Platform.runLater) to avoid stalling the JavaFX thread. The
-        // AtomicReference<Image> hand-off decouples the USB producer from the
-        // AnimationTimer consumer so a slow FX frame rate never blocks USB reads.
+        // Called for every frame to store the capture buffer.  This is the
+        // only sink invoked when enhancement is OFF (display goes through
+        // guiJpegSink for native-codec quality).  When enhancement is ON,
+        // enhancedDisplaySink handles the display while this still tracks the
+        // enhanced image for captures.
         Consumer<BufferedImage> rawSink = bufImg -> {
             latestBufferedImage.set(bufImg);
+        };
+
+        Consumer<BufferedImage> enhancedDisplaySink = bufImg -> {
             int w = bufImg.getWidth();
             int h = bufImg.getHeight();
-            int[] pixels = new int[w * h];
-            bufImg.getRGB(0, 0, w, h, pixels, 0, w);
-            double b = brightness;
-            if (b != 1.0) adjustBrightnessInPlace(pixels, b);
+            final int fw = w, fh = h;
+
+            int idx = pixelBufferIdx;
+            int[] pixels = pixelBuffers[idx];
+            if (pixels == null || pixels.length < w * h) {
+                pixels = new int[w * h];
+                pixelBuffers[idx] = pixels;
+            }
+
+            if (bufImg.getType() == BufferedImage.TYPE_3BYTE_BGR) {
+                byte[] src = ((DataBufferByte) bufImg.getRaster().getDataBuffer()).getData();
+                for (int i = 0, j = 0; i < src.length; i += 3, j++) {
+                    int b = src[i] & 0xFF;
+                    int g = src[i + 1] & 0xFF;
+                    int r = src[i + 2] & 0xFF;
+                    pixels[j] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            } else {
+                bufImg.getRGB(0, 0, w, h, pixels, 0, w);
+            }
+
+            pixelBufferIdx = (idx + 1) % 2;
+            final int[] px = pixels;
+
             Platform.runLater(() -> {
-                WritableImage fxImg = new WritableImage(w, h);
-                fxImg.getPixelWriter().setPixels(0, 0, w, h,
-                        PixelFormat.getIntArgbInstance(), pixels, 0, w);
-                latestFrame.set(fxImg);
+                if (cachedFxImage == null || cachedW != fw || cachedH != fh) {
+                    cachedFxImage = new WritableImage(fw, fh);
+                    cachedW = fw;
+                    cachedH = fh;
+                }
+                cachedFxImage.getPixelWriter().setPixels(0, 0, fw, fh,
+                        PixelFormat.getIntArgbInstance(), px, 0, fw);
+                latestFrame.set(cachedFxImage);
             });
         };
 
-        startDetection(rawSink);
+        // Runs on the decoder worker thread when enhancement is OFF.
+        // Uses JavaFX's native JPEG codec (same as the browser) for display,
+        // avoiding ImageIO color shifts entirely.
+        Consumer<byte[]> guiJpegSink = jpegBytes -> {
+            Image fxImg = new Image(new ByteArrayInputStream(jpegBytes));
+            Platform.runLater(() -> latestFrame.set(fxImg));
+        };
+
+        startDetection(rawSink, guiJpegSink, enhancedDisplaySink);
     }
 
     private int px(int v) { return (int) Math.round(v * uiScale); }
-
-    private static void adjustBrightnessInPlace(int[] argb, double b) {
-        for (int i = 0; i < argb.length; i++) {
-            int p = argb[i];
-            int a = p & 0xFF000000;
-            int r = Math.min(255, Math.max(0, (int) (((p >> 16) & 0xFF) * b)));
-            int g = Math.min(255, Math.max(0, (int) (((p >> 8) & 0xFF) * b)));
-            int bl = Math.min(255, Math.max(0, (int) ((p & 0xFF) * b)));
-            argb[i] = a | (r << 16) | (g << 8) | bl;
-        }
-    }
 
     private static BufferedImage applyBrightnessCopy(BufferedImage img, double b) {
         int w = img.getWidth();
@@ -227,8 +274,9 @@ public class DentalCameraFxApp extends Application {
 
         enableFiltersCb = new CheckBox("Enable Filters");
         enableFiltersCb.setStyle("-fx-text-fill: #ccc; -fx-font-size: " + px(12) + "px; -fx-font-weight: bold;");
-        enableFiltersCb.setSelected(true);
+        enableFiltersCb.setSelected(prefs.getBoolean(PREF_ENHANCEMENT, false));
         enableFiltersCb.selectedProperty().addListener((o, a, b) -> {
+            prefs.putBoolean(PREF_ENHANCEMENT, b);
             if (camera != null) camera.setEnhancementEnabled(b);
         });
 
@@ -356,6 +404,7 @@ public class DentalCameraFxApp extends Application {
         brightSlider.setPrefHeight(px(250));
         brightSlider.valueProperty().addListener((obs, old, val) -> {
             brightness = val.doubleValue();
+            brightnessEffect.setBrightness(val.doubleValue() - 1.0);
             prefs.putDouble(PREF_BRIGHTNESS, brightness);
             brightLabel.setText(String.format("%.2f×", val.doubleValue()));
         });
@@ -400,7 +449,7 @@ public class DentalCameraFxApp extends Application {
         VBox panel = new VBox(px(10), capturesHeader, scroll);
         panel.setStyle("-fx-background-color: #2b2b2b; -fx-border-color: #444; -fx-border-width: 0 0 0 1;");
         panel.setPrefWidth(px(200));
-        panel.setMinWidth(px(160));
+        panel.setMinWidth(px(40));
         return panel;
     }
 
@@ -423,7 +472,16 @@ public class DentalCameraFxApp extends Application {
 
     private void onCapture() {
         BufferedImage img = latestBufferedImage.get();
-        if (img == null) return;
+        if (img == null) {
+            byte[] jpeg = camera != null ? camera.getLastGoodJpeg() : null;
+            if (jpeg == null) return;
+            try {
+                img = ImageIO.read(new ByteArrayInputStream(jpeg));
+            } catch (IOException e) {
+                return;
+            }
+            if (img == null) return;
+        }
 
         String origBg = centerPane.getStyle();
         centerPane.setStyle("-fx-background-color: white;");
@@ -547,7 +605,8 @@ public class DentalCameraFxApp extends Application {
         return overlay;
     }
 
-    private void startDetection(Consumer<BufferedImage> rawSink) {
+    private void startDetection(Consumer<BufferedImage> rawSink, Consumer<byte[]> guiJpegSink,
+                                Consumer<BufferedImage> enhancedDisplaySink) {
         String savedDir = prefs.get(PREF_OUTPUT_DIR, "captures");
         currentOutputDir = Paths.get(savedDir);
 
@@ -560,17 +619,29 @@ public class DentalCameraFxApp extends Application {
 
                 Runnable captureCb = () -> {
                     BufferedImage latest = latestBufferedImage.get();
-                    if (latest != null) {
-                        BufferedImage adjusted = (brightness != 1.0) ? applyBrightnessCopy(latest, brightness) : latest;
-                        String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss_SSS"));
-                        saveCapture(adjusted);
-                        Platform.runLater(() -> addThumbnailEntry(adjusted, ts, null));
+                    if (latest == null) {
+                        byte[] jpeg = camera != null ? camera.getLastGoodJpeg() : null;
+                        if (jpeg == null) return;
+                        try {
+                            latest = ImageIO.read(new ByteArrayInputStream(jpeg));
+                        } catch (IOException e) {
+                            return;
+                        }
+                        if (latest == null) return;
                     }
+                    BufferedImage adjusted = (brightness != 1.0) ? applyBrightnessCopy(latest, brightness) : latest;
+                    String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss_SSS"));
+                    saveCapture(adjusted);
+                    Platform.runLater(() -> addThumbnailEntry(adjusted, ts, null));
                 };
 
+                ImageEnhancer.Config enhanceConfig = prefs.getBoolean(PREF_ENHANCEMENT, false)
+                        ? ImageEnhancer.Config.DEFAULT
+                        : ImageEnhancer.Config.OFF;
                 EndoscopeCamera cam = new EndoscopeCamera(
                         "fx-cam", 0, 0, rawSink, null, null,
-                        ImageEnhancer.Config.DEFAULT, captureCb);
+                        enhanceConfig, captureCb, guiJpegSink,
+                        enhancedDisplaySink);
 
                 if (cam.isActive()) {
                     EndoscopeCamera started = cam;

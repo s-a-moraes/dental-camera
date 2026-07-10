@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# dental-camera — launch the JavaFX GUI (Linux)
+set -euo pipefail
+
+APP_JAR="$(cd "$(dirname "$0")" && pwd)/lib/dental-camera.jar"
+JAVA_HOME="${JAVA_HOME:-}"
+JAVA_CMD=""
+
+# --- Locate a suitable java ---
+if [ -n "$JAVA_HOME" ]; then
+  JAVA_CMD="$JAVA_HOME/bin/java"
+elif command -v java &>/dev/null; then
+  JAVA_CMD="java"
+else
+  echo "ERROR: Java 17+ not found. Install a JDK (Liberica or ZuluFX) and set JAVA_HOME." >&2
+  exit 1
+fi
+
+# --- Check version ---
+JAVA_VER=$("$JAVA_CMD" -version 2>&1 | head -1 | sed 's/.*version "//; s/[^0-9].*//')
+if [ "$JAVA_VER" -lt 17 ] 2>/dev/null; then
+  echo "ERROR: Java 17+ required, found $("$JAVA_CMD" -version 2>&1 | head -1)" >&2
+  exit 1
+fi
+
+# --- Check JavaFX availability (GUI mode only) ---
+if ! "$JAVA_CMD" --list-modules 2>/dev/null | grep -q javafx.controls; then
+  echo "WARNING: JavaFX not found in the current JDK." >&2
+  echo "   The GUI requires a JDK that bundles JavaFX (e.g. BellSoft Liberica," >&2
+  echo "   Azul ZuluFX, or Oracle JDK)." >&2
+  echo "   Falling back to classpath mode — this may fail at runtime." >&2
+  echo "" >&2
+  echo "   Download Liberica JDK: https://bell-sw.com/libericajdk/" >&2
+  echo "" >&2
+fi
+
+exec "$JAVA_CMD" -jar "$APP_JAR" "$@"
